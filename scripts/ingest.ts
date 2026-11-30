@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import { readdir, readFile } from "node:fs/promises";
 import path from "node:path";
 import { loadEnvConfig } from "@next/env";
@@ -30,6 +31,10 @@ function titleFrom(content: string, filePath: string): string {
   return heading || path.basename(filePath, path.extname(filePath));
 }
 
+function hashContent(content: string): string {
+  return createHash("sha256").update(content, "utf8").digest("hex");
+}
+
 async function embedInBatches(chunks: string[]): Promise<number[][]> {
   const embeddings: number[][] = [];
 
@@ -45,30 +50,45 @@ async function replaceDocument(
   client: PoolClient,
   source: string,
   title: string,
+  contentHash: string,
   chunks: string[],
   embeddings: number[][],
 ): Promise<void> {
+  if (chunks.length !== embeddings.length) {
+    throw new Error(
+      `Embedding count (${embeddings.length}) does not match chunk count (${chunks.length}) for ${source}`,
+    );
+  }
+
   await client.query("BEGIN");
 
   try {
     const document = await client.query<{ id: string }>(
-      `INSERT INTO documents (source, title)
-       VALUES ($1, $2)
-       ON CONFLICT (source) DO UPDATE SET title = EXCLUDED.title
+      `INSERT INTO documents (source, title, content_hash)
+       VALUES ($1, $2, $3)
+       ON CONFLICT (source) DO UPDATE
+         SET title = EXCLUDED.title,
+             content_hash = EXCLUDED.content_hash
        RETURNING id`,
-      [source, title],
+      [source, title, contentHash],
     );
-    const documentId = document.rows[0].id;
+    const documentRow = document.rows[0];
+    if (!documentRow) {
+      throw new Error(`Failed to upsert document record for ${source}`);
+    }
+    const documentId = documentRow.id;
 
     await client.query("DELETE FROM chunks WHERE document_id = $1", [documentId]);
 
-    for (let index = 0; index < chunks.length; index += 1) {
-      await client.query(
-        `INSERT INTO chunks (document_id, chunk_index, content, embedding)
-         VALUES ($1, $2, $3, $4::vector)`,
-        [documentId, index, chunks[index], `[${embeddings[index].join(",")}]`],
-      );
-    }
+    const indices = chunks.map((_, index) => index);
+    const vectorStrings = embeddings.map((embedding) => `[${embedding.join(",")}]`);
+
+    await client.query(
+      `INSERT INTO chunks (document_id, chunk_index, content, embedding)
+       SELECT $1, idx, chunk_content, chunk_embedding::vector
+       FROM UNNEST($2::int[], $3::text[], $4::text[]) AS t(idx, chunk_content, chunk_embedding)`,
+      [documentId, indices, chunks, vectorStrings],
+    );
 
     await client.query("COMMIT");
   } catch (error) {
@@ -93,8 +113,20 @@ async function main(): Promise<void> {
       const chunks = chunkText(content);
       if (chunks.length === 0) continue;
 
-      const embeddings = await embedInBatches(chunks);
       const source = path.relative(process.cwd(), file).split(path.sep).join("/");
+      const contentHash = hashContent(content);
+
+      const existing = await pool.query<{ content_hash: string | null }>(
+        "SELECT content_hash FROM documents WHERE source = $1",
+        [source],
+      );
+
+      if (existing.rows[0]?.content_hash === contentHash) {
+        console.log(`Skipped ${source} (unchanged)`);
+        continue;
+      }
+
+      const embeddings = await embedInBatches(chunks);
       const client = await pool.connect();
 
       try {
@@ -102,6 +134,7 @@ async function main(): Promise<void> {
           client,
           source,
           titleFrom(content, file),
+          contentHash,
           chunks,
           embeddings,
         );

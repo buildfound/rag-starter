@@ -1,6 +1,6 @@
 "use client";
 
-import { FormEvent, useMemo, useState } from "react";
+import { FormEvent, useEffect, useMemo, useRef, useState } from "react";
 
 type Source = {
   number: number;
@@ -20,12 +20,24 @@ function decodeSources(encoded: string | null): Source[] {
   }
 }
 
+function formatSimilarity(similarity: number): string {
+  const clamped = Math.max(0, Math.min(1, similarity));
+  return `${Math.round(clamped * 100)}% match`;
+}
+
 export default function Home() {
   const [question, setQuestion] = useState("");
   const [answer, setAnswer] = useState("");
   const [sources, setSources] = useState<Source[]>([]);
   const [error, setError] = useState("");
   const [loading, setLoading] = useState(false);
+  const abortControllerRef = useRef<AbortController | null>(null);
+
+  useEffect(() => {
+    return () => {
+      abortControllerRef.current?.abort();
+    };
+  }, []);
 
   const citedSources = useMemo(() => {
     const citations = new Set(
@@ -34,10 +46,17 @@ export default function Home() {
     return sources.filter((source) => citations.has(source.number));
   }, [answer, sources]);
 
+  function stopStreaming() {
+    abortControllerRef.current?.abort();
+  }
+
   async function ask(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
     const trimmedQuestion = question.trim();
     if (!trimmedQuestion || loading) return;
+
+    const controller = new AbortController();
+    abortControllerRef.current = controller;
 
     setLoading(true);
     setAnswer("");
@@ -49,6 +68,7 @@ export default function Home() {
         method: "POST",
         headers: { "content-type": "application/json" },
         body: JSON.stringify({ question: trimmedQuestion }),
+        signal: controller.signal,
       });
 
       if (!response.ok) {
@@ -69,8 +89,17 @@ export default function Home() {
       }
       setAnswer((current) => current + decoder.decode());
     } catch (caught) {
+      if (caught instanceof DOMException && caught.name === "AbortError") {
+        return;
+      }
+      if (caught instanceof Error && caught.name === "AbortError") {
+        return;
+      }
       setError(caught instanceof Error ? caught.message : "Something went wrong.");
     } finally {
+      if (abortControllerRef.current === controller) {
+        abortControllerRef.current = null;
+      }
       setLoading(false);
     }
   }
@@ -81,8 +110,8 @@ export default function Home() {
         <p className="eyebrow">Next.js · pgvector · OpenAI</p>
         <h1>Ask your documents</h1>
         <p className="intro">
-          A minimal retrieval-augmented generation starter with answers grounded in
-          local source files.
+          A minimal retrieval-augmented generation starter with hybrid search and
+          answers grounded in local source files.
         </p>
       </section>
 
@@ -96,16 +125,22 @@ export default function Home() {
             placeholder="How does this starter retrieve context?"
             disabled={loading}
           />
-          <button type="submit" disabled={loading || !question.trim()}>
-            {loading ? "Answering…" : "Ask"}
-          </button>
+          {loading ? (
+            <button type="button" className="stop-button" onClick={stopStreaming}>
+              Stop
+            </button>
+          ) : (
+            <button type="submit" disabled={!question.trim()}>
+              Ask
+            </button>
+          )}
         </div>
       </form>
 
       {(answer || error || loading) && (
         <section className="result" aria-live="polite">
           <h2>Answer</h2>
-          {error ? <p className="error">{error}</p> : <p className="answer">{answer || "…"}</p>}
+          {error ? <p className="error">{error}</p> : <p className="answer">{answer || "..."}</p>}
 
           {citedSources.length > 0 && (
             <div className="sources">
@@ -113,8 +148,11 @@ export default function Home() {
               <ol>
                 {citedSources.map((source) => (
                   <li key={source.number} value={source.number}>
-                    <strong>{source.title}</strong>
-                    <span>{source.source}</span>
+                    <div className="source-header">
+                      <strong>{source.title}</strong>
+                      <span className="similarity">{formatSimilarity(source.similarity)}</span>
+                    </div>
+                    <span className="source-path">{source.source}</span>
                   </li>
                 ))}
               </ol>

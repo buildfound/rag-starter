@@ -1,17 +1,19 @@
 import { Pool } from "pg";
 
-let pool: Pool | undefined;
+const globalForDb = globalThis as typeof globalThis & {
+  __ragStarterPool?: Pool;
+};
 
 export function getPool(): Pool {
-  if (!pool) {
+  if (!globalForDb.__ragStarterPool) {
     const connectionString = process.env.DATABASE_URL;
 
     if (!connectionString) {
       throw new Error("DATABASE_URL is not set");
     }
 
-    pool = new Pool({ connectionString });
+    globalForDb.__ragStarterPool = new Pool({ connectionString });
   }
 
-  return pool;
+  return globalForDb.__ragStarterPool;
 }
